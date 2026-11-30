@@ -6,13 +6,45 @@ from azure.storage.blob import (
     BlobSasPermissions,
     generate_blob_sas,
 )
-from libs.utils.azure_storage import get_cached_blob_client, init_blob_client
+from io import BytesIO
+import logging
+import time
+from azure.core.exceptions import (
+    ServiceRequestError,
+    ServiceResponseError,
+    HttpResponseError,
+)
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
 from urllib.parse import unquote
 import os, pandas as pd, orjson as json
 
 bp = Blueprint()
+
+
+def _retry_blob_operation(operation, *args, max_retries: int = 5, delay: float = 1.0, **kwargs):
+    for attempt in range(max_retries + 1):
+        try:
+            return operation(*args, **kwargs)
+        except (ServiceRequestError, ServiceResponseError, HttpResponseError) as exc:
+            if isinstance(exc, HttpResponseError):
+                if exc.status_code not in (408, 429, 500, 502, 503, 504):
+                    raise
+
+            if attempt == max_retries:
+                raise
+
+            logging.warning(
+                "Blob operation %s failed: %s | retry=%s/%s",
+                operation.__name__, type(exc).__name__, attempt + 1, max_retries,
+            )
+            time.sleep(delay)
+
+
+def _download_blob(input_blob: BlobClient) -> bytes:
+    return input_blob.download_blob().readall()
+
+
 
 @bp.activity_trigger(input_name="ingress")
 def activity_esquireAudienceBuilder_formatPolygons(ingress: dict):
@@ -34,38 +66,48 @@ def activity_esquireAudienceBuilder_formatPolygons(ingress: dict):
     Raises:
     Exception: If an error occurs during the blob operations.
     """
-    # Initialize the source BlobClient
-    input_blob = get_cached_blob_client(ingress["source"])
-    df = pd.read_csv(ingress["source"])
+    # Apply identical network settings to both blob clients.
+    client_options = dict(
+        connection_timeout=60,
+        read_timeout=300,
+        retry_total=0,
+        retry_connect=0,
+        retry_read=0,
+        retry_status=0,
+    )
 
-    # Initialize the destination BlobClient
-    output_blob = init_blob_client(
+    # Retry the entire download, including reading the response body.
+    with BlobClient.from_blob_url(ingress["source"], **client_options) as input_blob:
+        df = pd.read_csv(BytesIO(_retry_blob_operation(_download_blob, input_blob)))
+        container_name = input_blob.container_name
+        blob_name = input_blob.blob_name + ".json"
+
+    # Process the CSV once, outside the retry loop.
+    payload = json.dumps(
+        [
+            feature
+            for item in df["polygon"].apply(eval)
+            for feature in item.get("features", [])
+        ]
+    )
+
+    with BlobClient.from_connection_string(
         conn_str=os.environ[ingress["destination"]["conn_str"]],
-        container_name=input_blob.container_name,
-        blob_name=input_blob.blob_name + ".json",
-    )
+        container_name=container_name,
+        blob_name=blob_name,
+        **client_options,
+    ) as output_blob:
+        _retry_blob_operation(output_blob.upload_blob, payload, overwrite=True)
 
-    # Process the CSV data and convert to JSON format
-    output_blob.upload_blob(
-        json.dumps(
-            [
-                feature
-                for item in df["polygon"].apply(eval)
-                for feature in item.get("features", [])
-            ]
-        ),
-        overwrite=True
-    )
+        # Generate a SAS token for the destination blob with read permissions
+        sas_token = generate_blob_sas(
+            account_name=output_blob.account_name,
+            container_name=output_blob.container_name,
+            blob_name=output_blob.blob_name,
+            account_key=output_blob.credential.account_key,
+            permission=BlobSasPermissions(read=True),
+            expiry=datetime.utcnow() + relativedelta(days=2),
+        )
 
-    # Generate a SAS token for the destination blob with read permissions
-    sas_token = generate_blob_sas(
-        account_name=output_blob.account_name,
-        container_name=output_blob.container_name,
-        blob_name=output_blob.blob_name,
-        account_key=output_blob.credential.account_key,
-        permission=BlobSasPermissions(read=True),
-        expiry=datetime.utcnow() + relativedelta(days=2),
-    )
-
-    # Return the URL of the destination blob with the SAS token
-    return unquote(output_blob.url) + "?" + sas_token
+        # Return the URL of the destination blob with the SAS token
+        return unquote(output_blob.url) + "?" + sas_token

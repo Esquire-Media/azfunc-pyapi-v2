@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Dict, Optional, TypedDict
 
 from azure.durable_functions import Blueprint
@@ -48,6 +49,72 @@ def _parse_ingress(ingress: Dict[str, Any]) -> Ingress:
     return {"audience": {"id": audience_id, "count": count}}
 
 
+def _register_keystone_binding() -> None:
+    connection_url = os.getenv("DATABIND_SQL_KEYSTONE")
+    if not connection_url:
+        raise RuntimeError(
+            "DATABIND_SQL_KEYSTONE environment variable is not configured."
+        )
+
+    register_binding(
+        "keystone",
+        "Structured",
+        "sql",
+        url=connection_url,
+        schemas=["keystone"],
+        pool_size=1000,
+        max_overflow=100,
+    )
+
+
+def _initialize_keystone(max_retries: int = 5, delay: float = 1.0):
+    for attempt in range(max_retries + 1):
+        provider = from_bind("keystone")
+        models = getattr(provider, "models", None) if provider is not None else None
+        keystone_models = models.get("keystone") if models is not None else None
+        Audience = keystone_models.get("Audience") if keystone_models is not None else None
+
+        if provider is None:
+            failure = "Keystone provider is None."
+        elif models is None:
+            failure = "Keystone provider.models is None."
+        elif keystone_models is None:
+            failure = f"Keystone schema was not found. Available schemas: {list(models.keys())}"
+        elif Audience is None:
+            failure = f"Audience model was not found. Available models: {list(keystone_models.keys())}"
+        else:
+            return provider, Audience
+
+        if attempt == max_retries:
+            raise RuntimeError(
+                f"Keystone initialization failed after {attempt + 1} attempts: {failure}"
+            )
+
+        logging.warning(
+            "Keystone initialization failed: %s | retry=%s/%s",
+            failure, attempt + 1, max_retries,
+        )
+        time.sleep(delay)
+        _register_keystone_binding()
+
+
+def _initialize_session(provider, max_retries: int = 5, delay: float = 1.0) -> Session:
+    for attempt in range(max_retries + 1):
+        session = provider.connect()
+        if session is not None:
+            return session
+
+        if attempt == max_retries:
+            raise RuntimeError(
+                f"Keystone session initialization failed after {attempt + 1} attempts."
+            )
+
+        logging.warning(
+            "Keystone session is None | retry=%s/%s", attempt + 1, max_retries,
+        )
+        time.sleep(delay)
+
+
 @bp.activity_trigger(input_name="ingress")
 def activity_esquireAudiencesBuilder_putAudience(ingress: Dict[str, Any]) -> Dict[str, Any]:
     """
@@ -84,73 +151,8 @@ def activity_esquireAudiencesBuilder_putAudience(ingress: Dict[str, Any]) -> Dic
     """
     payload: Ingress = _parse_ingress(ingress)
 
-    provider = from_bind("keystone")
-
-    models = getattr(provider, "models", None) if provider is not None else None
-    keystone_models = models.get("keystone") if models is not None else None
-    Audience = (
-        keystone_models.get("Audience")
-        if keystone_models is not None
-        else None
-    )
-
-    # Retry registration once if the provider or expected model mapping was not initialized correctly.
-    if provider is None or models is None or keystone_models is None or Audience is None:
-        connection_url = os.getenv("DATABIND_SQL_KEYSTONE")
-
-        if not connection_url:
-            raise RuntimeError(
-                "DATABIND_SQL_KEYSTONE environment variable is not configured."
-            )
-
-        register_binding(
-            "keystone",
-            "Structured",
-            "sql",
-            url=connection_url,
-            schemas=["keystone"],
-            pool_size=1000,
-            max_overflow=100,
-        )
-
-        # reinstatiate for final checks
-        provider = from_bind("keystone")
-
-        models = getattr(provider, "models", None) if provider is not None else None
-        keystone_models = models.get("keystone") if models is not None else None
-        Audience = (
-            keystone_models.get("Audience")
-            if keystone_models is not None
-            else None
-        )
-
-    if provider is None:
-        raise RuntimeError(
-            "Keystone provider was not available after binding registration."
-        )
-
-    if models is None:
-        raise RuntimeError(
-            "Keystone provider was instantiated, but provider.models is None."
-        )
-
-    if keystone_models is None:
-        available_schemas = list(models.keys())
-
-        raise RuntimeError(
-            "The 'keystone' schema was not found in provider.models. "
-            f"Available schemas: {available_schemas}"
-        )
-
-    if Audience is None:
-        available_models = list(keystone_models.keys())
-
-        raise RuntimeError(
-            "The 'Audience' model was not found in the 'keystone' schema. "
-            f"Available models: {available_models}"
-        )
-
-    session: Session = provider.connect()
+    provider, Audience = _initialize_keystone()
+    session: Session = _initialize_session(provider)
     try:
         with session.begin():
             # Read current value deterministically

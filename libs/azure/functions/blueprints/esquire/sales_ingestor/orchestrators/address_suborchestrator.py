@@ -45,6 +45,7 @@ def suborchestrator_salesIngestor_enrichAddresses(context: DurableOrchestrationC
                     "scope": settings["scope"],
                     "staging_table": settings["staging_table"],
                     "range": r,
+                    "cols": plan["cols"],
                     "fields": settings["fields"],
                     "metadata": settings["metadata"],
                     "tenant_id": settings.get("tenant_id"),
@@ -56,6 +57,6 @@ def suborchestrator_salesIngestor_enrichAddresses(context: DurableOrchestrationC
         results.extend(batch_results)
         i += parallelism
 
-    logger.warning(f"{settings['scope']} enrichment complete.", extra={"context": {"PartitionKey": settings["metadata"]["upload_id"]}})
+    logger.warning(f"[LOG] {settings['scope']} enrichment complete.", extra={"context": {"PartitionKey": settings["metadata"]["upload_id"]}})
 
     return results

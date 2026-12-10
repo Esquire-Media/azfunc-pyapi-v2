@@ -216,6 +216,7 @@ def rewrite_demographic_fields(json_logic: dict | str) -> dict:
     NUMERIC_RENAME = {
         "presenceOfChildren": "presence_of_children",
         "householdSize": "household_size",
+        "numberOfVehicles":"number_of_vehicles_in_hh"
     }
 
     CATEGORICAL_RENAME = {

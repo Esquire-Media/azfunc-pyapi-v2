@@ -5,6 +5,11 @@ from libs.utils.oauth2.tokens import TokenValidationError
 from libs.utils.logging import AzureTableHandler
 from uuid import UUID
 import orjson as json, logging, os
+import asyncio
+import re
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 bp = Blueprint()
 _MAX_REPLACEMENT_BATCHES = 10
@@ -48,12 +53,20 @@ async def starter_salesIngestor(req: HttpRequest, client: DurableOrchestrationCl
             tenant_id=os.environ['MS_TENANT_ID'], 
             client_id=os.environ['MS_CLIENT_ID']
         )
-        headers = validator(req.headers.get('authorization'))
+        authorization = req.headers.get('authorization')
+        headers = validator(authorization)
     except TokenValidationError as e:
         return HttpResponse(status_code=401, body=f"TokenValidationError: {e}")
     
-    # extract user information from bearer token metadata
-    payload['metadata']['uploader'] = headers.get("preferred_username")
+    # Resolve uploader only from validated claims or the corresponding directory user.
+    try:
+        payload['metadata']['uploader'] = await resolve_uploader_email(headers, authorization)
+    except UploaderResolutionError as e:
+        logger.warning("Uploader resolution failed: %s; claim names=%s", e, sorted(headers))
+        return HttpResponse(status_code=422, body=str(e))
+    except UploaderLookupError as e:
+        logger.warning("Uploader directory lookup failed: %s", e)
+        return HttpResponse(status_code=503, body="Unable to resolve uploader from Microsoft Graph.")
     # Start the same orchestration for both ordinary and replacement uploads.
     instance_id = await client.start_new(
         orchestration_function_name="orchestrator_salesIngestor",
@@ -68,6 +81,132 @@ async def starter_salesIngestor(req: HttpRequest, client: DurableOrchestrationCl
     )
 
     return client.create_check_status_response(req, instance_id)
+
+class UploaderResolutionError(ValueError):
+    """The validated token does not identify a user with a usable email."""
+
+
+class UploaderLookupError(RuntimeError):
+    """Microsoft Graph could not complete the directory lookup."""
+
+
+def _email_value(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    # Guest-account UPNs such as user_example.com#EXT#@tenant.onmicrosoft.com
+    # are directory identifiers, not usable uploader email addresses.
+    if "#ext#" in value.casefold():
+        return None
+    if not re.fullmatch(
+        r'[^@\s<>,;:()\\"]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+'
+        r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?",
+        value,
+    ):
+        return None
+    return value
+
+
+def _claim_email_values(value):
+    # Scan values, not claim names; support nested JSON and multi-valued claims.
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _claim_email_values(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _claim_email_values(item)
+    else:
+        email = _email_value(value)
+        if email:
+            yield email
+
+
+async def resolve_uploader_email(claims, authorization):
+    if claims.get("idtyp") == "app":
+        raise UploaderResolutionError("An application-only token has no human uploader.")
+
+    email = _email_value(claims.get("preferred_username"))
+    if email:
+        return email
+
+    # Accept a unique email-shaped value from any validated claim. If there
+    # are several distinct addresses, resolve the signed-in user via Graph.
+    candidates = {}
+    for email in _claim_email_values(claims):
+        candidates.setdefault(email.casefold(), email)
+    if len(candidates) == 1:
+        return next(iter(candidates.values()))
+
+    return await asyncio.to_thread(_lookup_uploader_email, authorization)
+
+
+def _graph_access_token(authorization):
+    parts = authorization.split() if isinstance(authorization, str) else []
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise UploaderResolutionError("A user bearer token is required for Graph lookup.")
+
+    client_secret = os.environ.get("MS_CLIENT_SECRET")
+    if not client_secret:
+        raise UploaderLookupError("MS_CLIENT_SECRET is not configured.")
+
+    # Redeem the same validated API access token for a delegated Graph token.
+    # Request only User.Read; no application permissions or managed identity.
+    try:
+        tenant_id = UUID(os.environ["MS_TENANT_ID"])
+        request = Request(
+            f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
+            data=urlencode({
+                "client_id": os.environ["MS_CLIENT_ID"],
+                "client_secret": client_secret,
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": parts[1],
+                "requested_token_use": "on_behalf_of",
+                "scope": "https://graph.microsoft.com/User.Read",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urlopen(request, timeout=10) as response:
+            result = json.loads(response.read())
+    except HTTPError as e:
+        raise UploaderLookupError(f"Microsoft OBO token exchange HTTP {e.code}") from None
+    except Exception as e:
+        raise UploaderLookupError(f"Microsoft OBO token exchange: {type(e).__name__}") from None
+
+    graph_token = result.get("access_token") if isinstance(result, dict) else None
+    if not isinstance(graph_token, str) or not graph_token.strip():
+        raise UploaderLookupError("Microsoft OBO exchange returned no access token.")
+    return graph_token
+
+
+def _lookup_uploader_email(authorization):
+    graph_token = _graph_access_token(authorization)
+    try:
+        request = Request(
+            "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName",
+            headers={
+                "Authorization": f"Bearer {graph_token}",
+                "Accept": "application/json",
+            },
+        )
+        with urlopen(request, timeout=10) as response:
+            profile = json.loads(response.read())
+    except HTTPError as e:
+        if e.code == 404:
+            raise UploaderResolutionError("Token does not identify a directory user.") from None
+        raise UploaderLookupError(f"Graph HTTP {e.code}") from None
+    except Exception as e:
+        # Never log tokens, API response bodies, or raw claim values.
+        raise UploaderLookupError(f"Graph request: {type(e).__name__}") from None
+
+    if not isinstance(profile, dict):
+        raise UploaderLookupError("Graph returned an invalid user profile.")
+
+    email = _email_value(profile.get("mail")) or _email_value(profile.get("userPrincipalName"))
+    if not email:
+        raise UploaderResolutionError("Directory user has no usable email or sign-in address.")
+    return email
+
 
 def validate_schema(settings):
     if not isinstance(settings, dict):

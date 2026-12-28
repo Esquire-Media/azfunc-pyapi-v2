@@ -1,5 +1,6 @@
 from azure.durable_functions import Blueprint, DurableOrchestrationClient
 from azure.functions import HttpRequest, HttpResponse
+from libs.azure.key_vault import KeyVaultClient
 from libs.utils.oauth2.tokens.microsoft import ValidateMicrosoft
 from libs.utils.oauth2.tokens import TokenValidationError
 from libs.utils.logging import AzureTableHandler
@@ -145,18 +146,26 @@ def _graph_access_token(authorization):
     if len(parts) != 2 or parts[0].lower() != "bearer":
         raise UploaderResolutionError("A user bearer token is required for Graph lookup.")
 
-    client_secret = os.environ.get("MS_CLIENT_SECRET")
-    if not client_secret:
-        raise UploaderLookupError("MS_CLIENT_SECRET is not configured.")
+    # Retrieve Graph credentials only when the delegated lookup is needed.
+    try:
+        client = KeyVaultClient("graph-service")
+        client_id = client.get_secret("client-id").value
+        client_secret = client.get_secret("client-secret").value
+        tenant_id = client.get_secret("tenant-id").value
+    except Exception as e:
+        raise UploaderLookupError(f"Graph Key Vault lookup: {type(e).__name__}") from None
+
+    if not all(isinstance(value, str) and value.strip() for value in (client_id, client_secret, tenant_id)):
+        raise UploaderLookupError("Graph Key Vault credentials are incomplete.")
 
     # Redeem the same validated API access token for a delegated Graph token.
     # Request only User.Read; no application permissions or managed identity.
     try:
-        tenant_id = UUID(os.environ["MS_TENANT_ID"])
+        tenant_id = UUID(tenant_id)
         request = Request(
             f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
             data=urlencode({
-                "client_id": os.environ["MS_CLIENT_ID"],
+                "client_id": client_id,
                 "client_secret": client_secret,
                 "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
                 "assertion": parts[1],

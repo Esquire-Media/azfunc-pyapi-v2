@@ -4,6 +4,7 @@ from libs.utils.oauth2.tokens.microsoft import ValidateMicrosoft
 from libs.utils.oauth2.tokens import TokenValidationError
 from libs.utils.logging import AzureTableHandler
 from uuid import UUID
+from base64 import b64decode
 import orjson as json, logging, os
 
 bp = Blueprint()
@@ -48,12 +49,22 @@ async def starter_salesIngestor(req: HttpRequest, client: DurableOrchestrationCl
             tenant_id=os.environ['MS_TENANT_ID'], 
             client_id=os.environ['MS_CLIENT_ID']
         )
-        validator(req.headers.get('authorization'))
+        authorization = req.headers.get('authorization')
+        validator(authorization)
     except TokenValidationError as e:
         return HttpResponse(status_code=401, body=f"TokenValidationError: {e}")
     
-    # Map the frontend email to the existing uploader metadata field.
-    payload["metadata"]["uploader"] = payload["metadata"].pop("email")
+    # Prefer frontend metadata; otherwise read the original bearer token's claim.
+    # The existing token validator must succeed before this fallback is used.
+    uploader = payload["metadata"].get("uploader")
+    if not isinstance(uploader, str) or not uploader.strip():
+        uploader = _preferred_username_from_bearer(authorization)
+        if not uploader:
+            return HttpResponse(
+                status_code=400,
+                body="Missing or invalid uploader metadata; token has no preferred_username.",
+            )
+        payload["metadata"]["uploader"] = uploader
     # Start the same orchestration for both ordinary and replacement uploads.
     instance_id = await client.start_new(
         orchestration_function_name="orchestrator_salesIngestor",
@@ -69,6 +80,33 @@ async def starter_salesIngestor(req: HttpRequest, client: DurableOrchestrationCl
 
     return client.create_check_status_response(req, instance_id)
 
+def _preferred_username_from_bearer(authorization):
+    """Read the original JWT payload after the caller validates its bearer token."""
+    if not isinstance(authorization, str):
+        return None
+
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+
+    segments = parts[1].split(".")
+    if len(segments) != 3:
+        return None
+
+    try:
+        encoded = segments[1]
+        encoded += "=" * (-len(encoded) % 4)
+        claims = json.loads(b64decode(encoded, altchars=b"-_", validate=True))
+    except (ValueError, TypeError):
+        return None
+
+    if not isinstance(claims, dict):
+        return None
+
+    value = claims.get("preferred_username")
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def validate_schema(settings):
     if not isinstance(settings, dict):
         return {"status": "error", "error": "Payload must be an object"}
@@ -83,8 +121,7 @@ def validate_schema(settings):
     # required metadata information
     for metadata in [
         "tenant_id",
-        "blob_id",
-        "email"
+        "blob_id"
         ]:
         value = settings['metadata'].get(metadata)
         if not isinstance(value, str) or not value.strip():
